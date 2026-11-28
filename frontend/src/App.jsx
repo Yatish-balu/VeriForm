@@ -5,6 +5,7 @@ import TopHeader from './components/TopHeader';
 import AskAIDrawer from './components/AskAIDrawer';
 import HelpModal from './components/HelpModal';
 import LoginPage from './pages/LoginPage';
+import ProtectedRoute from './components/ProtectedRoute';
 import UploadBFormPage from './pages/UploadBFormPage';
 import ReviewQueuePage from './pages/ReviewQueuePage';
 import RoomSummariesPage from './pages/RoomSummariesPage';
@@ -182,7 +183,14 @@ export default function App() {
       <BrowserRouter>
         <Routes>
           <Route path="/login" element={<LoginPage />} />
-          <Route path="/*" element={<WorkspaceShell />} />
+          <Route
+            path="/*"
+            element={
+              <ProtectedRoute>
+                <WorkspaceShell />
+              </ProtectedRoute>
+            }
+          />
         </Routes>
       </BrowserRouter>
     </AuthProvider>

@@ -8,16 +8,63 @@ export const apiClient = axios.create({
   timeout: 30000,
 });
 
+let inMemoryAccessToken = null;
+
+export function setAuthToken(token) {
+  inMemoryAccessToken = token || null;
+}
+
+function attachBearerHeader(config, token) {
+  if (!token) return;
+  if (typeof config.headers?.set === 'function') {
+    config.headers.set('Authorization', `Bearer ${token}`);
+  } else {
+    config.headers = config.headers || {};
+    config.headers.Authorization = `Bearer ${token}`;
+  }
+}
+
 apiClient.interceptors.request.use(async (config) => {
+  let token = inMemoryAccessToken;
   if (isSupabaseConfigured && supabase) {
     const { data } = await supabase.auth.getSession();
-    const token = data?.session?.access_token;
-    if (token) {
-      config.headers.Authorization = `Bearer ${token}`;
+    const sessionToken = data?.session?.access_token;
+    if (sessionToken) {
+      token = sessionToken;
+      inMemoryAccessToken = sessionToken;
     }
   }
+  attachBearerHeader(config, token);
   return config;
 });
+
+apiClient.interceptors.response.use(
+  (response) => response,
+  async (error) => {
+    const originalRequest = error?.config;
+    if (
+      error?.response?.status === 401 &&
+      originalRequest &&
+      !originalRequest._retriedAuth
+    ) {
+      originalRequest._retriedAuth = true;
+      if (isSupabaseConfigured && supabase) {
+        const { data, error: refreshError } = await supabase.auth.refreshSession();
+        const refreshedToken = data?.session?.access_token;
+        if (!refreshError && refreshedToken) {
+          inMemoryAccessToken = refreshedToken;
+          attachBearerHeader(originalRequest, refreshedToken);
+          return apiClient(originalRequest);
+        }
+      }
+      inMemoryAccessToken = null;
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('veriform:unauthorized'));
+      }
+    }
+    return Promise.reject(error);
+  }
+);
 
 async function getCurrentUserId() {
   if (isSupabaseConfigured && supabase) {

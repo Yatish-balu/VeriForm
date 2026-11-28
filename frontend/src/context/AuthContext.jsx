@@ -1,8 +1,10 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { setAuthToken } from '../api/client';
 
 const DEV_SESSION_STORAGE_KEY = 'veriform_dev_auth_session';
 const IS_DEV = Boolean(import.meta.env.DEV);
+const ALLOW_DEV_MOCK = IS_DEV && import.meta.env.VITE_USE_MOCK_DATA !== 'false';
 
 const AuthContext = createContext(null);
 
@@ -28,9 +30,19 @@ export function AuthProvider({ children }) {
 
   const authMode = isSupabaseConfigured
     ? 'supabase'
-    : IS_DEV
+    : ALLOW_DEV_MOCK
     ? 'dev-mock'
     : 'unconfigured';
+
+  useEffect(() => {
+    const handleUnauthorized = () => {
+      setAuthToken(null);
+      setSession(null);
+      setUser(null);
+    };
+    window.addEventListener('veriform:unauthorized', handleUnauthorized);
+    return () => window.removeEventListener('veriform:unauthorized', handleUnauthorized);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -41,6 +53,7 @@ export function AuthProvider({ children }) {
         .then(({ data }) => {
           if (!active) return;
           const nextSession = data?.session ?? null;
+          setAuthToken(nextSession?.access_token ?? null);
           setSession(nextSession);
           setUser(nextSession?.user ?? null);
           setLoading(false);
@@ -53,6 +66,7 @@ export function AuthProvider({ children }) {
         data: { subscription },
       } = supabase.auth.onAuthStateChange((_event, nextSession) => {
         if (!active) return;
+        setAuthToken(nextSession?.access_token ?? null);
         setSession(nextSession ?? null);
         setUser(nextSession?.user ?? null);
         setLoading(false);
@@ -64,13 +78,14 @@ export function AuthProvider({ children }) {
       };
     }
 
-    // Clear dev mock session if not running in development mode
-    if (!IS_DEV) {
+    // Clear dev mock session if not running in dev-mock mode
+    if (!ALLOW_DEV_MOCK) {
       try {
         window.localStorage.removeItem(DEV_SESSION_STORAGE_KEY);
       } catch {
         // ignore storage errors
       }
+      setAuthToken(null);
       setLoading(false);
       return () => {
         active = false;
@@ -104,14 +119,20 @@ export function AuthProvider({ children }) {
         }
         throw new Error(error.message || 'Unable to sign in. Please try again.');
       }
+      if (!data?.session?.access_token) {
+        throw new Error(
+          'Sign-in did not return an active session token. Confirm your email or check Supabase Auth settings.'
+        );
+      }
+      setAuthToken(data.session.access_token);
       setSession(data.session);
       setUser(data.user);
       return { user: data.user, session: data.session };
     }
 
-    if (!IS_DEV) {
+    if (!ALLOW_DEV_MOCK) {
       throw new Error(
-        'Authentication service is not configured for this environment. Contact your administrator.'
+        'Supabase authentication is required when live API mode is enabled. Check VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.'
       );
     }
 
@@ -148,6 +169,7 @@ export function AuthProvider({ children }) {
     } catch {
       // ignore storage errors
     }
+    setAuthToken(null);
     setSession(null);
     setUser(null);
   };
