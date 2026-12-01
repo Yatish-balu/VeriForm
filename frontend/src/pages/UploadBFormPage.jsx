@@ -1,10 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Check, Download, AlertCircle } from 'lucide-react';
+import { useSearchParams } from 'react-router-dom';
 import StepIndicator from '../components/StepIndicator';
 import DocumentViewer, { DocumentFullscreenModal } from '../components/DocumentViewer';
 import PreFlightCard from '../components/PreFlightCard';
 import ReadyActionCard from '../components/ReadyActionCard';
-import { exportFormPdf, extractFormAttendance } from '../api/client';
+import { exportFormPdf, extractFormAttendance, fetchFormDetail, finalizeFormRequest, reviewAttendance } from '../api/client';
 import { analyzeUploadedDocument, formatFileSize } from '../utils/imageQuality';
 
 function groupAttendanceByPaper(form) {
@@ -42,11 +43,17 @@ export default function UploadBFormPage({
   setUploadedPreviewUrl,
   onAddHistoryRecord,
   onNavigateReview,
+  onFormFinalized,
 }) {
+  const [search, setSearch] = useSearchParams();
+  const savedFormId = search.get('form_id');
   const [workflowStep, setWorkflowStep] = useState(1); // 1 = Upload form (matches screenshot), 2 = Review extraction, 3 = Finalize & export
   const [isExtracting, setIsExtracting] = useState(false);
   const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [extractionResult, setExtractionResult] = useState(null);
+  const [loadingSaved, setLoadingSaved] = useState(false);
+  const [savingAttendanceId, setSavingAttendanceId] = useState(null);
+  const [isFinalizing, setIsFinalizing] = useState(false);
   const [selectedPaperId, setSelectedPaperId] = useState(null);
   const [extractError, setExtractError] = useState('');
   const [zoom, setZoom] = useState(1);
@@ -57,6 +64,27 @@ export default function UploadBFormPage({
 
   const papers = groupAttendanceByPaper(extractionResult?.form);
   const selectedPaper = papers.find((paper) => paper.id === selectedPaperId) ?? papers[0];
+  const finalized = extractionResult?.form?.status === 'final';
+  const isSaving = Boolean(savingAttendanceId || isFinalizing);
+
+  useEffect(() => {
+    if (!savedFormId) return;
+    const controller = new AbortController();
+    setLoadingSaved(true);
+    setExtractionResult(null);
+    setExtractError('');
+    setSelectedPaperId(null);
+    fetchFormDetail(savedFormId, controller.signal).then((form) => {
+      if (controller.signal.aborted) return;
+      setExtractionResult({ form, isMockResult: false, sourceLabel: 'Saved Form-B' });
+      setWorkflowStep(form.status === 'final' ? 3 : 2);
+    }).catch((error) => {
+      if (!controller.signal.aborted) setExtractError(error.message);
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoadingSaved(false);
+    });
+    return () => controller.abort();
+  }, [savedFormId]);
 
   const isPdf = Boolean(
     uploadedFile &&
@@ -133,7 +161,7 @@ export default function UploadBFormPage({
       return;
     }
     if (extractionResult && extractedFile.current === uploadedFile) {
-      setWorkflowStep(2);
+      setWorkflowStep(finalized ? 3 : 2);
       return;
     }
     extractionInFlight.current = true;
@@ -147,7 +175,7 @@ export default function UploadBFormPage({
       extractedFile.current = uploadedFile;
       setExtractionResult(result);
       setSelectedPaperId(null);
-      setWorkflowStep(2);
+      setWorkflowStep(result.form.status === 'final' ? 3 : 2);
       onAddHistoryRecord?.(result.form, documentData?.fileName || uploadedFile.name);
     } catch (err) {
       setExtractError(err?.message || 'Unable to extract attendance from this sheet.');
@@ -157,23 +185,58 @@ export default function UploadBFormPage({
     }
   };
 
-  const handleRowStatusToggle = (attendanceId, nextStatus) => {
-    setExtractionResult((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        form: {
-          ...prev.form,
-          rows: prev.form.rows.map((r) =>
-            r.id === attendanceId ? { ...r, status: nextStatus, needsReview: false } : r
-          ),
-        },
-      };
-    });
+  const handleRowStatusToggle = async (attendanceId, nextStatus) => {
+    if (!extractionResult || finalized || isSaving) return;
+    const { id: formId } = extractionResult.form;
+    setSavingAttendanceId(attendanceId);
+    setExtractError('');
+    try {
+      const decision = await reviewAttendance(formId, attendanceId, nextStatus.toLowerCase());
+      const resolvedIds = new Set(decision.resolved_doubt_ids);
+      setExtractionResult((current) => {
+        if (current?.form.id !== formId) return current;
+        const doubts = (current.form.doubts || []).map((doubt) => resolvedIds.has(doubt.id)
+          ? { ...doubt, resolved: true, resolution: decision.status }
+          : doubt);
+        const needsReview = doubts.some((doubt) => doubt.attendance_id === attendanceId && !doubt.resolved);
+        return { ...current, form: {
+          ...current.form,
+          doubts,
+          rows: current.form.rows.map((row) => row.id === attendanceId ? { ...row, status: nextStatus, needsReview } : row),
+        } };
+      });
+      onAddHistoryRecord?.();
+    } catch (error) {
+      setExtractError(error.message);
+    } finally {
+      setSavingAttendanceId(null);
+    }
+  };
+
+  const handleApprove = async () => {
+    const formId = extractionResult?.form.id;
+    if (!formId || isSaving) return;
+    if (finalized) {
+      setWorkflowStep(3);
+      return;
+    }
+    setIsFinalizing(true);
+    setExtractError('');
+    try {
+      const { data: form } = await finalizeFormRequest(formId, true);
+      if (form?.id !== formId || form.status !== 'final') throw new Error('The server did not confirm finalization.');
+      setExtractionResult((current) => current?.form.id === formId ? { ...current, form } : current);
+      onFormFinalized?.(formId);
+      setWorkflowStep(3);
+    } catch (error) {
+      setExtractError(error.message);
+    } finally {
+      setIsFinalizing(false);
+    }
   };
 
   const handleExportCsv = () => {
-    if (!extractionResult?.form?.rows) return;
+    if (!finalized || !extractionResult?.form?.rows) return;
     const header = ['Subject Code', 'Exam Date', 'Sl No', 'USN', 'Student Name', 'Attendance'];
     const lines = papers.flatMap((paper) => paper.rows.map((row) => [
       paper.subjectCode, paper.examDate, row.slNo, row.usn, row.name, row.status,
@@ -185,14 +248,15 @@ export default function UploadBFormPage({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${documentData.fileName.replace(/\.[^.]+$/, '')}_attendance.csv`;
+    const name = savedFormId ? `form_b_${extractionResult.form.room_no}` : documentData?.fileName || 'form_b';
+    a.download = `${name.replace(/\.[^.]+$/, '')}_attendance.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
   const handleExportPdf = async () => {
     const formId = extractionResult?.form?.id;
-    if (!formId) return;
+    if (!formId || !finalized) return;
     setIsExportingPdf(true);
     setExtractError('');
     try {
@@ -207,12 +271,22 @@ export default function UploadBFormPage({
     }
   };
 
+  const handleReturnToUpload = () => {
+    if (isSaving) return;
+    if (savedFormId) {
+      setExtractionResult(null);
+      setLoadingSaved(false);
+      setSearch({});
+    }
+    setWorkflowStep(1);
+  };
+
   const statusPill = isExtracting
     ? { label: 'Extracting attendance…', cls: 'bg-[#FBEFD9] text-[#92400E]' }
+    : finalized
+    ? { label: 'Finalized & ready to export', cls: 'bg-[#EAF2E8] text-[#166534]' }
     : workflowStep === 2
     ? { label: 'Extraction ready for review', cls: 'bg-[#FBEFD9] text-[#92400E]' }
-    : workflowStep === 3
-    ? { label: 'Finalized & ready to export', cls: 'bg-[#EAF2E8] text-[#166534]' }
     : { label: 'Ready to extract', cls: 'bg-[#EAF2E8] text-[#166534]' };
 
   return (
@@ -241,7 +315,7 @@ export default function UploadBFormPage({
         <StepIndicator
           currentStep={workflowStep}
           onStepClick={(step) => {
-            if (step === 1) setWorkflowStep(1);
+            if (step === 1) handleReturnToUpload();
             if (step === 2 && extractionResult) setWorkflowStep(2);
           }}
         />
@@ -253,9 +327,10 @@ export default function UploadBFormPage({
           <span>{extractError}</span>
         </div>
       )}
+      {loadingSaved && <p role="status" className="text-sm text-[#64748B]">Loading saved attendance…</p>}
 
       {/* Step 1: Default Two-Column View (Exact Reference Layout) */}
-      {workflowStep === 1 && (
+      {workflowStep === 1 && !loadingSaved && !savedFormId && (
         <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.87fr)_minmax(340px,1fr)] gap-6 items-stretch">
           <DocumentViewer
             documentData={documentData}
@@ -304,27 +379,30 @@ export default function UploadBFormPage({
               </div>
 
               <div className="flex items-center gap-2.5">
-                <button
+                {!savedFormId && <button
                   type="button"
                   onClick={() => setWorkflowStep(1)}
+                  disabled={isSaving}
                   className="inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] border border-[#E5E7EB] text-[12.5px] font-medium text-[#111827] hover:bg-[#F7F7F5]"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
                   <span>Back to sheet</span>
-                </button>
+                </button>}
                 <button
                   type="button"
                   onClick={() => onNavigateReview(extractionResult.form.id)}
+                  disabled={isSaving}
                   className="px-3.5 py-2 rounded-[10px] border border-[#E5E7EB] text-[12.5px] font-medium text-[#111827] hover:bg-[#F7F7F5]"
                 >
                   Open Review Queue
                 </button>
                 <button
                   type="button"
-                  onClick={() => setWorkflowStep(3)}
-                  className="px-4 py-2 rounded-[10px] bg-[#293F2D] text-white text-[12.5px] font-semibold hover:bg-[#203324]"
+                  onClick={handleApprove}
+                  disabled={isSaving}
+                  className="px-4 py-2 rounded-[10px] bg-[#293F2D] text-white text-[12.5px] font-semibold hover:bg-[#203324] disabled:opacity-40"
                 >
-                  Approve &amp; Continue
+                  {isFinalizing ? 'Finalizing…' : finalized ? 'Continue to export' : 'Finalize & continue'}
                 </button>
               </div>
             </div>
@@ -394,10 +472,11 @@ export default function UploadBFormPage({
                         </span>
                       </td>
                       <td className="py-3 pl-3 pr-6 text-right">
-                        <div className="inline-flex items-center gap-1.5">
+                        {finalized ? <span className="text-[#64748B]">Finalized</span> : <div className="inline-flex items-center gap-1.5" aria-busy={savingAttendanceId === row.id}>
                           <button
                             type="button"
                             onClick={() => handleRowStatusToggle(row.id, 'Present')}
+                            disabled={isSaving}
                             className={`px-2.5 py-1 rounded-[7px] text-[11.5px] font-medium border ${
                               row.status === 'Present'
                                 ? 'bg-[#EAF2E8] border-[#C6DFC2] text-[#166534]'
@@ -409,6 +488,7 @@ export default function UploadBFormPage({
                           <button
                             type="button"
                             onClick={() => handleRowStatusToggle(row.id, 'Absent')}
+                            disabled={isSaving}
                             className={`px-2.5 py-1 rounded-[7px] text-[11.5px] font-medium border ${
                               row.status === 'Absent'
                                 ? 'bg-[#F9E4E4] border-[#ECC8C8] text-[#991B1B]'
@@ -417,7 +497,7 @@ export default function UploadBFormPage({
                           >
                             Absent
                           </button>
-                        </div>
+                        </div>}
                       </td>
                     </tr>
                   ))}
@@ -433,10 +513,10 @@ export default function UploadBFormPage({
         <div className="bg-white border border-[#E5E7EB] rounded-[14px] p-6 sm:p-8 max-w-[720px]">
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#EAF2E8] text-[#166534] text-[12px] font-medium">
             <Check className="w-3.5 h-3.5" />
-            <span>Ready to finalize &amp; export</span>
+            <span>Finalized and ready to export</span>
           </div>
           <h2 className="mt-3 text-[20px] font-bold text-[#111827]">
-            {documentData.fileName} verified
+            {(!savedFormId && documentData?.fileName) || `Room ${extractionResult.form.room_no}`} verified
           </h2>
           <p className="mt-1.5 text-[13.5px] text-[#64748B]">
             {extractionResult.form.rows.filter((r) => r.status === 'Present').length} Present ·{' '}
@@ -472,10 +552,10 @@ export default function UploadBFormPage({
             </button>
             <button
               type="button"
-              onClick={() => setWorkflowStep(1)}
+              onClick={handleReturnToUpload}
               className="px-4 py-2.5 rounded-[10px] text-[13px] font-medium text-[#64748B] hover:text-[#111827]"
             >
-              Return to document view
+              {savedFormId ? 'Start new upload' : 'Return to document view'}
             </button>
           </div>
         </div>

@@ -52,6 +52,8 @@ def _format_timestamp(dt: Optional[datetime]) -> str:
 
 def _resolve_verification_info(form: Form) -> Tuple[str, str]:
     """Return (verified_by_display, timestamp_display) from attendance or form metadata."""
+    if form.status != "final":
+        return "Pending Review", "—"
     resolved_rows = [
         row for row in (form.attendance or [])
         if row.resolved_by is not None or row.resolved_at is not None
@@ -62,12 +64,10 @@ def _resolve_verification_info(form: Form) -> Tuple[str, str]:
             key=lambda r: r.resolved_at or datetime.min.replace(tzinfo=timezone.utc),
         )
         verifier = str(latest.resolved_by) if latest.resolved_by else "Reviewer"
-        ts = _format_timestamp(latest.resolved_at or form.created_at)
+        ts = _format_timestamp(latest.resolved_at)
         return verifier, ts
 
-    if form.uploaded_by:
-        return f"Uploaded by {form.uploaded_by}", _format_timestamp(form.created_at)
-    return "Pending Review", _format_timestamp(form.created_at)
+    return "—", "—"
 
 
 def generate_form_pdf(form: Form) -> bytes:
@@ -191,7 +191,7 @@ def generate_form_pdf(form: Form) -> bytes:
         ],
         [
             Paragraph("Semester", cell_bold),
-            Paragraph(str(form.semester or "—"), cell_style),
+        Paragraph(", ".join(map(str, form.semesters or [])) or form.semester or "—", cell_style),
             Paragraph("Department", cell_bold),
             Paragraph(str(form.department or "—"), cell_style),
         ],

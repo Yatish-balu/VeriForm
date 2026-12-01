@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-import re
 from collections import defaultdict
 from dataclasses import replace
 from hashlib import sha256
@@ -13,22 +13,36 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, Upl
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
-from app.core.config import settings
 from app.db import service as svc
 from app.db.auth import require_user
 from app.db.database import get_db
 from app.db.supabase_client import delete_image, sign_form_image, upload_image
 from app.models.orm import Form as StoredForm
-from app.models.schemas import DoubtOut, FormDetailOut, FormListItem, FormStatus, IdentityReviewRow
+from app.models.schemas import (
+    AttendanceReviewIn,
+    AttendanceReviewOut,
+    DoubtOut,
+    FormDetailOut,
+    FormListItem,
+    FormStatus,
+    IdentityReviewRow,
+    ReviewQueueItem,
+)
 from app.services.export import generate_form_pdf
-from app.services.gemini_extraction import ExtractedCell, ExtractedForm, extract_form
-from app.services.validation import generate_doubts, identity_needs_review
+from app.services.gemini_extraction import (
+    ExtractedCell,
+    ExtractedForm,
+    ExtractionUnavailableError,
+    FormDocumentError,
+    extract_form,
+)
+from app.services.pdf_attendance import is_unsigned_roster
+from app.services.validation import generate_doubts, identity_needs_review, validate_attendance_marks
 
 router = APIRouter(dependencies=[Depends(require_user)])
 logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
-AMBIGUOUS_MARK = re.compile(r"\b(?:cross(?:ed)?|scribbl\w*|ambiguous|unclear|illegible)\b", re.IGNORECASE)
 FILE_FORMATS = {
     "image/jpeg": ("jpg", bytes.fromhex("ffd8ff")),
     "image/png": ("png", bytes.fromhex("89504e470d0a1a0a")),
@@ -89,10 +103,11 @@ def _align_extraction(extracted: ExtractedForm) -> tuple[list[dict], ExtractedFo
         ]
         students.append(replace(student, usn=usn, cells=cells))
 
-    return sessions, replace(extracted, sessions=validation_sessions, students=students)
+    aligned = replace(extracted, sessions=validation_sessions, students=students)
+    return sessions, validate_attendance_marks(aligned)
 
 
-async def form_detail(form: StoredForm) -> FormDetailOut:
+async def form_detail(form: StoredForm, *, include_preview: bool = True) -> FormDetailOut:
     """Serialize a form and supply a fresh private preview link when available."""
     detail = FormDetailOut.model_validate(form)
     if any(doubt.type == "unreadable_usn" and doubt.attendance_id is None for doubt in detail.doubts):
@@ -108,7 +123,9 @@ async def form_detail(form: StoredForm) -> FormDetailOut:
         detail.identity_review_rows = sorted(
             rows.values(), key=lambda row: (row.sl_no is None, row.sl_no or 0, row.usn)
         )
-    if form.image_url:
+    if not include_preview:
+        detail.image_url = None
+    elif form.image_url:
         try:
             detail.image_url = await run_in_threadpool(sign_form_image, form.image_url, form.id)
         except Exception:
@@ -138,7 +155,7 @@ async def upload_form(
     uploaded_by: UUID | None = Form(None, description="Optional authenticated user UUID"),
     user_id: UUID = Depends(require_user),
     db: AsyncSession = Depends(get_db),
-):
+) -> FormDetailOut:
     if uploaded_by is not None and uploaded_by != user_id:
         raise HTTPException(403, "The uploader must match the authenticated user.")
 
@@ -153,6 +170,8 @@ async def upload_form(
         raise HTTPException(413, "File too large. Maximum size is 20 MB.")
     if not file_bytes.startswith(signature):
         raise HTTPException(400, "The file contents do not match the selected JPG, PNG, or PDF type.")
+    if content_type == "application/pdf" and await run_in_threadpool(is_unsigned_roster, file_bytes):
+        raise HTTPException(422, str(FormDocumentError("unsigned")))
 
     source_sha256 = sha256(file_bytes).hexdigest()
     existing_id = await svc.find_upload(db, user_id, source_sha256)
@@ -163,8 +182,12 @@ async def upload_form(
 
     try:
         extracted = await extract_form(file_bytes, content_type)
+    except FormDocumentError as exc:
+        raise HTTPException(422, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(422, "Unable to read this Form-B. Check that the whole sheet is legible.") from exc
+    except ExtractionUnavailableError as exc:
+        raise HTTPException(503, "The attendance recognition service did not return a result. Try uploading again.") from exc
     except NotImplementedError as exc:
         raise HTTPException(503, "Form-B extraction is not available.") from exc
     except Exception as exc:
@@ -188,25 +211,17 @@ async def upload_form(
         existing_id = await svc.find_upload(db, user_id, source_sha256)
         return await _reuse_upload(db, existing_id, response)
     sessions = await svc.save_sessions(db, form.id, sessions_data)
-    students = {}
-    # Acquire any new USN index entries in the same order across concurrent uploads.
-    for student in sorted(extracted.students, key=lambda student: student.usn):
-        students[student.usn] = await svc.save_or_get_student(db, student.usn, student.name)
+    students = await svc.save_or_get_students(db, {student.usn: student.name for student in extracted.students})
 
     records = []
     for student in extracted.students:
         for session, cell in zip(sessions, student.cells):
-            needs_confirmation = (
-                cell.confidence < settings.CONFIDENCE_THRESHOLD
-                or cell.mark_type == "ambiguous"
-                or AMBIGUOUS_MARK.search(cell.ai_note or "") is not None
-            )
             records.append({
                 "form_id": form.id,
                 "session_id": session.id,
                 "student_id": students[student.usn].id,
                 "sl_no": student.sl_no,
-                "status": "unclear" if needs_confirmation else cell.status,
+                "status": cell.status,
                 "confidence": cell.confidence,
                 "ai_note": cell.ai_note,
             })
@@ -259,6 +274,41 @@ async def list_forms(status: FormStatus | None = None, db: AsyncSession = Depend
     return await svc.list_forms(db, status=status)
 
 
+@router.get("/review-queue", response_model=list[ReviewQueueItem])
+async def review_queue(form_id: UUID | None = None, db: AsyncSession = Depends(get_db)) -> list[ReviewQueueItem]:
+    """Return review items and previews in one request."""
+    forms = await svc.get_review_forms(db, form_id)
+    await db.commit()
+    items: list[ReviewQueueItem] = []
+    for start in range(0, len(forms), 8):
+        details = await asyncio.gather(*(
+            form_detail(form, include_preview=form_id is not None or form.status != "final")
+            for form in forms[start : start + 8]
+        ))
+        for detail in details:
+            cells = {cell.id: cell for cell in detail.attendance}
+            sessions = {session.id: session for session in detail.sessions}
+            for doubt in detail.doubts:
+                cell = cells.get(doubt.attendance_id) if doubt.attendance_id else None
+                student = cell.student if cell else None
+                session = sessions.get(cell.session_id) if cell else None
+                items.append(ReviewQueueItem(
+                    **doubt.model_dump(),
+                    room_no=detail.room_no,
+                    exam_name=detail.exam_name,
+                    uploaded_at=detail.created_at,
+                    image_url=detail.image_url,
+                    usn=student.usn if student else None,
+                    student_name=student.name if student else None,
+                    sl_no=cell.sl_no if cell else None,
+                    exam_date=session.exam_date if session else None,
+                    subject_code=session.subject_code if session else None,
+                    confidence=cell.confidence if cell else None,
+                    identity_review_rows=detail.identity_review_rows if doubt.type == "unreadable_usn" and not doubt.attendance_id else [],
+                ))
+    return items
+
+
 @router.get("/{form_id}", response_model=FormDetailOut)
 async def get_form(form_id: UUID, db: AsyncSession = Depends(get_db)):
     """Retrieve the sheet, exam sessions, attendance, and review history."""
@@ -280,19 +330,41 @@ async def list_form_doubts(
     return await svc.get_doubts(db, form_id, resolved=resolved)
 
 
+@router.patch("/{form_id}/attendance/{attendance_id}", response_model=AttendanceReviewOut)
+async def review_attendance(
+    form_id: UUID,
+    attendance_id: UUID,
+    body: AttendanceReviewIn,
+    user_id: UUID = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> AttendanceReviewOut:
+    """Save the reviewer decision for a cell and its related doubts."""
+    try:
+        resolved = await svc.review_attendance(db, form_id, attendance_id, body.status, user_id)
+    except svc.ReviewConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if resolved is None:
+        raise HTTPException(404, "Attendance cell not found on this Form-B.")
+    await db.commit()
+    return AttendanceReviewOut(id=attendance_id, status=body.status, resolved_doubt_ids=resolved)
+
+
 # ─────────────────────────────────────────────────────────────
 # GET /api/forms/{id}/export
 # ─────────────────────────────────────────────────────────────
 @router.get("/{form_id}/export")
-async def export_form_pdf(form_id: UUID, db: AsyncSession = Depends(get_db)) -> Response:
+async def export_form_pdf(form_id: UUID, draft: bool = False, db: AsyncSession = Depends(get_db)) -> Response:
     """Export a form's attendance sheet as a downloadable PDF."""
     form = await svc.get_form(db, form_id)
     if not form:
         raise HTTPException(status_code=404, detail="Form not found.")
+    if form.status != "final" and not draft:
+        raise HTTPException(409, "Finish reviewing and finalize this Form-B before exporting the verified PDF.")
 
     pdf_bytes = generate_form_pdf(form)
     safe_room = "".join(c if c.isalnum() or c in "-_" else "_" for c in (form.room_no or "unknown"))
-    filename = f"form_b_{safe_room}_{form_id}.pdf"
+    suffix = "_draft" if form.status != "final" else ""
+    filename = f"form_b_{safe_room}_{form_id}{suffix}.pdf"
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",

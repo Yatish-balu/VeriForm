@@ -38,6 +38,7 @@ Send the signed-in user's Supabase access token as `Authorization: Bearer <acces
   "room_no":            "string",
   "exam_name":          "string",
   "semester":           "string",
+  "semesters":          [5],
   "department":         "string",
   "image_url":          "string | null",
   "footer_present_raw": "string | null",
@@ -118,7 +119,7 @@ Send the signed-in user's Supabase access token as `Authorization: Bearer <acces
 
 Upload a B-form scan. The server runs Gemini Vision extraction, persists all data, and generates doubts for low-confidence cells.
 
-A repeat submission of the same file by the same user returns the existing form and review decisions. Uploading a changed file creates a new form.
+A repeat submission of the same valid file by the same user returns the existing form and review decisions. Uploading a changed file creates a new form.
 
 **Request** — `multipart/form-data`
 
@@ -135,6 +136,7 @@ A repeat submission of the same file by the same user returns the existing form 
   "room_no":            "101",
   "exam_name":          "5th Sem CIE-1",
   "semester":           "5",
+  "semesters":          [5],
   "department":         "Chemistry",
   "image_url":          "https://xyz.supabase.co/storage/v1/object/sign/bforms/forms/form-uuid.jpg?token=example",
   "footer_present_raw": "42",
@@ -188,7 +190,7 @@ A repeat submission of the same file by the same user returns the existing form 
 | `400` | Unsupported file type or contents that do not match the MIME type |
 | `403` | Uploader UUID differs from the signed-in user |
 | `413` | File exceeds 20 MB |
-| `422` | Unreadable or inconsistent Form-B data |
+| `422` | Unsigned, unreadable, wrong document type, or inconsistent Form-B data. The `detail` string explains the issue. A sheet with written absence marks can be processed even if no student signed. |
 | `502` | Extraction service error |
 | `503` | Extraction or private storage is unavailable |
 
@@ -196,7 +198,7 @@ A repeat submission of the same file by the same user returns the existing form 
 
 ### 2 · `GET /api/forms`
 
-List unique uploads with a count of still-open doubts. `can_finalize` is true when a form is pending finalization and has no open doubts or unclear attendance cells.
+List unique uploads with their open review-item count and finalization eligibility. `open_doubts` counts the same grouped cards shown in the Review Queue. `can_finalize` is true when a form is awaiting review and has no open doubts or unclear attendance cells.
 
 **Query params** — optional `status=processing`, `status=needs_review`, or `status=final`.
 
@@ -230,6 +232,20 @@ List unique uploads with a count of still-open doubts. `can_finalize` is true wh
 **Errors** — `500` on DB failure
 
 ---
+
+#### `GET /api/forms/review-queue`
+
+Returns `list[ReviewQueueItem]` in one request. Pass optional `form_id` to scope the queue to a single saved form, including a finalized form's review history.
+
+Each item includes the fields from `DoubtOut`, plus `room_no`, `exam_name`, `uploaded_at` (ISO datetime), and nullable `image_url` (signed preview), `usn`, `student_name`, `sl_no`, `exam_date`, `subject_code`, and `confidence`. `identity_review_rows` is an array of `{student_id, sl_no, usn, name}` for a form-level identity doubt and is empty for other items.
+
+#### `PATCH /api/forms/{form_id}/attendance/{attendance_id}`
+
+Accepts `{"status":"present"}` or `{"status":"absent"}`. Saves the authenticated reviewer's decision and resolves the associated attendance doubts together. Identity and form-level doubts require separate review. Returns `{"id":"attendance-uuid","status":"present","resolved_doubt_ids":["doubt-uuid"]}`. Returns `404` for an unknown form or cell and `409` if the form is unavailable for editing.
+
+#### `GET /api/forms/{form_id}/export`
+
+Downloads a verified PDF for a finalized form. A form still awaiting review returns `409`. Pass `draft=true` to download the current review state as a draft PDF.
 
 ### 3 · `GET /api/forms/{id}`
 
@@ -371,6 +387,7 @@ Default response:
   "room_no":            "101",
   "exam_name":          "5th Sem CIE-1",
   "semester":           "5",
+  "semesters":          [5],
   "department":         "Chemistry",
   "image_url":          "https://...",
   "footer_present_raw": "42",
@@ -397,9 +414,11 @@ Default response:
 
 Returns one entry per exam date and subject in a room. Each entry uses the latest finalized upload for that paper if available. Otherwise it uses the latest upload awaiting review with `verified: false`. The percentage is present divided by all attendance rows, including unclear rows.
 
-The room and branch endpoints accept optional query parameters `exam_year` (calendar year of the exam date) and `form_id` (saved Form-B UUID). With `form_id` set, results come from that upload.
+The room and branch endpoints accept optional query parameters `exam_year` (calendar year of the exam date), `semester` (one integer from summary options), and `form_id` (saved Form-B UUID). A single-semester sheet appears in that semester's summary. Mixed-semester sheets appear under All semesters because attendance rows store no individual semester.
 
-Call `GET /api/summary/options` with the same query parameters to discover valid `rooms`, `branches`, and `exam_years` for the saved records. Room and branch choices respect both filters. Exam years reflect the available dates for the selected form or for all saved forms.
+Call `GET /api/summary/options` with the same query parameters to get `rooms` and `branches` for the current filters and `exam_years` and `semesters` for the selected form or across all saved forms.
+
+Pass `default_for=room` or `default_for=branch` to also return `initial_summary` for the first available choice. That field uses `RoomSummaryOut` or `BranchSummaryOut` respectively and is omitted when there is no matching choice.
 
 **Path params**
 
@@ -442,6 +461,10 @@ Call `GET /api/summary/options` with the same query parameters to discover valid
 | Status | Condition |
 |--------|-----------|
 | `404` | No forms found for `room_no` |
+
+#### `GET /api/summary/room/{room_no}/sessions/{session_id}/export`
+
+Downloads a single exam session as PDF or PNG. Supply the card's `form_id` and optional `format=pdf` or `format=png`. A mismatched room, form, or session returns `404`. The CSV option is generated in the browser from the same session roster.
 
 ---
 

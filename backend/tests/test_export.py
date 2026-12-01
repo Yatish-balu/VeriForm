@@ -6,10 +6,12 @@ Run with:  pytest tests/test_export.py -v
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 import uuid
 
+import pdfplumber
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
@@ -91,6 +93,7 @@ def _make_sample_form(form_id: uuid.UUID | None = None) -> SimpleNamespace:
         room_no="101",
         exam_name="5th Sem CIE-1",
         semester="5",
+        semesters=[5],
         department="Chemistry",
         status="final",
         uploaded_by=uuid.uuid4(),
@@ -122,6 +125,19 @@ def test_generate_form_pdf_returns_valid_pdf_bytes():
     assert isinstance(pdf_bytes, bytes)
     assert len(pdf_bytes) > 0
     assert pdf_bytes.startswith(b"%PDF-")
+
+
+def test_final_pdf_does_not_show_pending_review_without_attendance_edits():
+    form = _make_sample_form()
+    form.uploaded_by = None
+    for row in form.attendance:
+        row.status = "present"
+        row.resolved_by = row.resolved_at = None
+    pdf_bytes = generate_form_pdf(form)  # type: ignore[arg-type]
+    with pdfplumber.open(BytesIO(pdf_bytes)) as report:
+        first_page = report.pages[0].extract_text()
+    assert "FINAL" in first_page
+    assert "Pending Review" not in first_page
 
 
 @pytest.mark.asyncio

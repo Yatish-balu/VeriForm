@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { downloadBlob } from '../utils/download';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
@@ -66,6 +67,9 @@ function normalizeFormDetail(form) {
     unclear: 'Unclear',
   };
   const sessionMap = new Map((form?.sessions || []).map((s) => [s.id, s]));
+  const openAttendanceIds = new Set((form?.doubts || [])
+    .filter((doubt) => !doubt.resolved && doubt.attendance_id)
+    .map((doubt) => doubt.attendance_id));
   const rows = (form?.attendance || []).map((att, index) => {
     const session = sessionMap.get(att.session_id);
     const status = statusLabels[att.status] || 'Unclear';
@@ -82,7 +86,7 @@ function normalizeFormDetail(form) {
       status,
       confidence,
       aiNote: att.ai_note || '',
-      needsReview: status === 'Unclear' || confidence < 0.75,
+      needsReview: status === 'Unclear' || openAttendanceIds.has(att.id),
     };
   });
 
@@ -105,26 +109,16 @@ export async function checkBackendHealth() {
  * Extract attendance from uploaded Form-B file.
  * Calls live backend POST /api/forms/upload with Gemini Flash vision extraction.
  */
-export async function extractFormAttendance({ file, documentData }) {
+export async function extractFormAttendance({ file }) {
   if (!(file instanceof File)) {
     throw new Error('Please upload a JPG, PNG, or PDF Form-B file to run live extraction.');
-  }
-  if (isSupabaseConfigured && supabase) {
-    const { data } = await supabase.auth.getSession();
-    if (!data?.session?.access_token) {
-      throw new Error('Your session has expired or you are not logged in. Please sign in to verify attendance.');
-    }
   }
   try {
     const formData = new FormData();
     formData.append('file', file);
-    const userId = await getCurrentUserId();
-    if (userId) {
-      formData.append('uploaded_by', userId);
-    }
     const res = await apiClient.post('/api/forms/upload', formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
-      timeout: 90000,
+      timeout: 120000,
     });
     return {
       isMockResult: false,
@@ -132,6 +126,9 @@ export async function extractFormAttendance({ file, documentData }) {
       form: normalizeFormDetail(res.data),
     };
   } catch (err) {
+    if (err?.code === 'ECONNABORTED' || err?.code === 'ETIMEDOUT') {
+      throw new Error('The upload server did not respond. Try uploading again.');
+    }
     throw new Error(getErrorMessage(err, 'Unable to extract attendance from this sheet.'));
   }
 }
@@ -145,49 +142,31 @@ export async function fetchFormsList(signal) {
   }
 }
 
-export async function fetchReviewDoubts(signal) {
+export async function fetchFormDetail(formId, signal) {
   try {
-    const formsRes = await apiClient.get('/api/forms', { signal });
-    const forms = formsRes.data || [];
-    
-    // Concurrently fetch form details in parallel instead of sequential waterfall
-    const targetForms = forms.filter((f) => (f.open_doubts ?? 1) > 0 || f.status !== 'final');
-    const detailResults = await Promise.all(
-      targetForms.map((f) =>
-        apiClient
-          .get(`/api/forms/${f.id}`, { signal })
-          .then((res) => ({ form: f, detail: res.data || {} }))
-          .catch(() => ({ form: f, detail: {} }))
-      )
-    );
+    const { data } = await apiClient.get(`/api/forms/${formId}`, { signal });
+    return normalizeFormDetail(data);
+  } catch (err) {
+    throw new Error(getErrorMessage(err, 'Unable to load the saved Form-B.'));
+  }
+}
 
-    const allDoubts = [];
-    for (const { form: f, detail } of detailResults) {
-      const attendanceById = new Map(
-        (detail.attendance || []).map((att) => [att.id, att])
-      );
-      const sessionsById = new Map((detail.sessions || []).map((session) => [session.id, session]));
-      for (const d of detail.doubts || []) {
-        const att = d.attendance_id ? attendanceById.get(d.attendance_id) : null;
-        const session = sessionsById.get(att?.session_id);
-        allDoubts.push({
-          ...d,
-          room_no: detail.room_no || f.room_no,
-          exam_name: detail.exam_name || f.exam_name,
-          usn: att?.student?.usn,
-          student_name: att?.student?.name,
-          sl_no: att?.sl_no,
-          exam_date: session?.exam_date,
-          subject_code: session?.subject_code,
-          uploaded_at: detail.created_at || f.created_at,
-          image_url: detail.image_url,
-          identity_review_rows: d.type === 'unreadable_usn' && !d.attendance_id
-            ? detail.identity_review_rows || [] : [],
-          confidence: att?.confidence ?? null,
-        });
-      }
-    }
-    return { isMock: false, data: allDoubts };
+export async function reviewAttendance(formId, attendanceId, status) {
+  try {
+    const { data } = await apiClient.patch(`/api/forms/${formId}/attendance/${attendanceId}`, { status });
+    return data;
+  } catch (err) {
+    throw new Error(getErrorMessage(err, 'Unable to save this attendance decision.'));
+  }
+}
+
+export async function fetchReviewDoubts(formId, signal) {
+  try {
+    const { data } = await apiClient.get('/api/forms/review-queue', {
+      params: { form_id: formId || undefined },
+      signal,
+    });
+    return { isMock: false, data };
   } catch (err) {
     throw new Error(getErrorMessage(err, 'Unable to load review items.'));
   }
@@ -202,52 +181,54 @@ export async function resolveDoubtDecision(doubtId, resolution) {
   }
 }
 
-export async function finalizeFormRequest(formId) {
+export async function finalizeFormRequest(formId, includeDetail = false) {
   try {
     const res = await apiClient.post(`/api/forms/${formId}/finalize`, null, {
-      params: { include_detail: false },
+      params: { include_detail: includeDetail },
     });
-    return { isMock: false, data: res.data };
+    return { isMock: false, data: includeDetail ? normalizeFormDetail(res.data) : res.data };
   } catch (err) {
     throw new Error(getErrorMessage(err, 'Failed to finalize form.'));
   }
 }
 
-export async function exportFormPdf(formId, fallbackFilename) {
+async function downloadReport(path, params, fallbackFilename, fallbackError) {
   try {
-    const res = await apiClient.get(`/api/forms/${formId}/export`, {
+    const res = await apiClient.get(path, {
       responseType: 'blob',
       timeout: 30000,
+      params,
     });
     const disposition = res.headers?.['content-disposition'] || '';
     const match = disposition.match(/filename="?([^"]+)"?/i);
-    const filename = match?.[1] || fallbackFilename || `form_b_${formId}.pdf`;
-    const blob = new Blob([res.data], { type: 'application/pdf' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    const filename = match?.[1] || fallbackFilename;
+    downloadBlob(res.data, filename);
     return { filename };
   } catch (err) {
     if (err?.response?.data instanceof Blob) {
-      try {
-        const text = await err.response.data.text();
-        const parsed = JSON.parse(text);
-        if (parsed?.detail) {
-          throw new Error(typeof parsed.detail === 'string' ? parsed.detail : JSON.stringify(parsed.detail));
-        }
-      } catch (parseErr) {
-        if (parseErr instanceof Error && parseErr.message && !parseErr.message.startsWith('Unexpected')) {
-          throw parseErr;
-        }
-      }
+      const detail = await err.response.data.text().then(JSON.parse).catch(() => null);
+      throw new Error(getErrorMessage({ response: { data: detail } }, fallbackError));
     }
-    throw new Error(getErrorMessage(err, 'Failed to export PDF report.'));
+    throw new Error(getErrorMessage(err, fallbackError));
   }
+}
+
+export function exportFormPdf(formId, fallbackFilename, draft = false) {
+  return downloadReport(
+    `/api/forms/${formId}/export`,
+    draft ? { draft: true } : undefined,
+    fallbackFilename || `form_b_${formId}${draft ? '_draft' : ''}.pdf`,
+    'Failed to export PDF report.',
+  );
+}
+
+export function exportRoomSession(roomNo, session, format, filename) {
+  return downloadReport(
+    `/api/summary/room/${encodeURIComponent(roomNo)}/sessions/${encodeURIComponent(session.session_id)}/export`,
+    { form_id: session.form_id, format },
+    filename,
+    'Unable to export this exam session.',
+  );
 }
 
 export async function fetchSummaryOptions(params, signal) {

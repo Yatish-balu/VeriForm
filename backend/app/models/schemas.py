@@ -67,6 +67,15 @@ class AttendanceUpdateIn(BaseModel):
     resolved_by: UUID
 
 
+class AttendanceReviewIn(BaseModel):
+    status: Literal["present", "absent"]
+
+
+class AttendanceReviewOut(AttendanceReviewIn):
+    id: UUID
+    resolved_doubt_ids: list[UUID]
+
+
 # ─────────────────────────────────────────────────────────────
 # Doubt
 # ─────────────────────────────────────────────────────────────
@@ -114,6 +123,7 @@ class FormOut(BaseModel):
     room_no:            str
     exam_name:          str
     semester:           str
+    semesters:          list[int] = Field(default_factory=list)
     department:         str
     image_url:          Optional[str]
     footer_present_raw: Optional[str]
@@ -136,6 +146,20 @@ class FormDetailOut(FormOut):
     sessions:   List[SessionOut]  = []
     attendance: List[AttendanceOut] = []
     doubts:     List[DoubtOut]    = []
+    identity_review_rows: list[IdentityReviewRow] = Field(default_factory=list)
+
+
+class ReviewQueueItem(DoubtOut):
+    room_no: str
+    exam_name: str
+    uploaded_at: datetime
+    image_url: str | None = None
+    usn: str | None = None
+    student_name: str | None = None
+    sl_no: int | None = None
+    exam_date: date | None = None
+    subject_code: str | None = None
+    confidence: float | None = None
     identity_review_rows: list[IdentityReviewRow] = Field(default_factory=list)
 
 
@@ -201,6 +225,8 @@ class SummaryOptionsOut(BaseModel):
     rooms: list[str]
     branches: list[str]
     exam_years: list[int]
+    semesters: list[str]
+    initial_summary: RoomSummaryOut | BranchSummaryOut | None = None
 
 
 # ─────────────────────────────────────────────────────────────

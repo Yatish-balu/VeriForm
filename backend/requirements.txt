@@ -18,6 +18,7 @@ pydantic-settings==2.6.1
 
 # ── AI ───────────────────────────────────────────────────────
 google-genai==2.34.0
+pdfplumber==0.11.9              # read digital Form-B grids before extraction
 
 # ── Image processing ─────────────────────────────────────────
 Pillow==11.0.0
@@ -25,6 +26,7 @@ opencv-python-headless>=4.9,<5     # Laplacian blur scoring in preprocess.py (no
 
 # ── Reports ──────────────────────────────────────────────────
 reportlab==4.2.5
+pypdfium2==5.15.2              # render room summary PDFs as PNG
 weasyprint==62.3
 
 # ── Testing ──────────────────────────────────────────────────

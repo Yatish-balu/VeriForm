@@ -209,7 +209,7 @@ def test_footer_mismatch_emits_footer_mismatch() -> None:
         {
             "attendance_id": None,
             "type": "footer_mismatch",
-            "message": "Footer says 5 but I counted 1",
+            "message": "2026-01-10 21CS51: Written present total is 5. Counted 1, with 0 unclear.",
             "ai_guess": None,
         }
     ]

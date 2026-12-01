@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { ArrowUpRight, Download } from 'lucide-react';
 import { Link } from 'react-router-dom';
-import { exportFormPdf } from '../api/client';
+import { exportFormPdf, finalizeFormRequest } from '../api/client';
 
 const FORM_STATUS = {
   processing: { label: 'Processing', color: 'bg-[#F1F0EC] text-[#475569]' },
@@ -17,7 +17,7 @@ function displayStatus(form) {
   return form.status;
 }
 
-export default function FormHistoryPage({ forms, loading, error, onRetry, onOpenUpload }) {
+export default function FormHistoryPage({ forms, loading, error, onRetry, onOpenUpload, onFormFinalized }) {
   const [statusFilter, setStatusFilter] = useState('all');
   const [exportingId, setExportingId] = useState(null);
   const [exportError, setExportError] = useState('');
@@ -29,10 +29,16 @@ export default function FormHistoryPage({ forms, loading, error, onRetry, onOpen
     });
 
   const handleExportPdf = async (form) => {
+    if (exportingId) return;
     setExportingId(form.id);
     setExportError('');
     try {
-      await exportFormPdf(form.id, `form_b_${form.room_no || 'sheet'}_${form.id}.pdf`);
+      if (form.can_finalize) {
+        const { data } = await finalizeFormRequest(form.id);
+        if (data?.id !== form.id || data.status !== 'final') throw new Error('The server did not confirm finalization.');
+        onFormFinalized(form.id);
+      }
+      await exportFormPdf(form.id, undefined, form.status !== 'final' && !form.can_finalize);
     } catch (err) {
       setExportError(err?.message || 'Unable to export PDF.');
     } finally {
@@ -140,11 +146,11 @@ export default function FormHistoryPage({ forms, loading, error, onRetry, onOpen
                           <button
                             type="button"
                             onClick={() => handleExportPdf(form)}
-                            disabled={exportingId === form.id}
+                            disabled={Boolean(exportingId)}
                             className="inline-flex items-center gap-1 text-[12.5px] font-medium text-[#475569] hover:text-[#111827] disabled:opacity-40"
                           >
                             <Download className="w-3.5 h-3.5" />
-                            <span>{exportingId === form.id ? 'Exporting…' : 'Export PDF'}</span>
+                            <span>{exportingId === form.id ? 'Exporting…' : form.status === 'final' ? 'Export PDF' : form.can_finalize ? 'Finalize & export PDF' : 'Export draft PDF'}</span>
                           </button>
                           <Link to={`/rooms?form_id=${encodeURIComponent(form.id)}`} className="text-[12.5px] font-medium text-[#293F2D] hover:underline">Room summary</Link>
                           <Link to={`/branches?form_id=${encodeURIComponent(form.id)}`} className="text-[12.5px] font-medium text-[#293F2D] hover:underline">Branch summary</Link>

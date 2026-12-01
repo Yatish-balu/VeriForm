@@ -1,11 +1,11 @@
 import React, { useState } from 'react';
-import { Check, CheckCircle2, AlertTriangle, AlertCircle, Loader2 } from 'lucide-react';
+import { Check, CheckCircle2, AlertTriangle, AlertCircle, Download, Loader2 } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { finalizeFormRequest, resolveDoubtDecision } from '../api/client';
+import { exportFormPdf, finalizeFormRequest, resolveDoubtDecision } from '../api/client';
 
 const FINALIZE_BATCH_SIZE = 4;
 
-function groupDoubts(doubts) {
+export function groupDoubts(doubts) {
   const byKey = new Map();
   for (const doubt of doubts) {
     const key = JSON.stringify(doubt.type === 'unreadable_usn'
@@ -33,6 +33,7 @@ export default function ReviewQueuePage({
   const [filter, setFilter] = useState('open');
   const [savingDecisions, setSavingDecisions] = useState({});
   const [finalizingId, setFinalizingId] = useState(null);
+  const [exportingId, setExportingId] = useState(null);
   const [finalizeMsg, setFinalizeMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -46,7 +47,7 @@ export default function ReviewQueuePage({
   const groups = groupDoubts(formId ? doubts.filter((doubt) => doubt.form_id === formId) : doubts);
   const openDoubts = groups.filter(({ current }) => !current.resolved);
   const hasPendingSaves = Object.keys(savingDecisions).length > 0;
-  const finalizeDisabled = formsLoading || Boolean(formsError) || hasPendingSaves || finalizing;
+  const finalizeDisabled = formsLoading || Boolean(formsError) || hasPendingSaves || finalizing || Boolean(exportingId);
   const resolvedDoubts = groups.filter(({ current }) => current.resolved);
   const visible = filter === 'open' ? openDoubts : filter === 'resolved' ? resolvedDoubts : groups;
 
@@ -84,7 +85,7 @@ export default function ReviewQueuePage({
   };
 
   const handleFinalize = async (selectedForms) => {
-    if (finalizeDisabled || selectedForms.length === 0) return;
+    if (finalizeDisabled || selectedForms.length === 0) return false;
     setFinalizingId(selectedForms.length === 1 ? selectedForms[0].id : 'all');
     setFinalizeMsg('');
     setErrorMsg('');
@@ -112,8 +113,23 @@ export default function ReviewQueuePage({
         setErrorMsg(failures.join(' '));
         onRefreshForms();
       }
+      return finalizedCount === selectedForms.length;
     } finally {
       setFinalizingId(null);
+    }
+  };
+
+  const handleExport = async (form) => {
+    if (finalizeDisabled) return;
+    if (form.status !== 'final' && !(await handleFinalize([form]))) return;
+    setExportingId(form.id);
+    setErrorMsg('');
+    try {
+      await exportFormPdf(form.id);
+    } catch (error) {
+      setErrorMsg(error.message);
+    } finally {
+      setExportingId(null);
     }
   };
 
@@ -178,6 +194,14 @@ export default function ReviewQueuePage({
             Room {scopedForm.room_no} · {scopedForm.exam_name}
           </span>}
           <Link className="text-[#293F2D] underline" to="/review">View full Review Queue</Link>
+          {scopedForm?.status === 'needs_review' && <Link className="text-[#293F2D] underline" to={`/upload?form_id=${encodeURIComponent(formId)}`}>Review attendance rows</Link>}
+          {scopedForm?.status === 'final' && (
+            <button type="button" onClick={() => handleExport(scopedForm)} disabled={finalizeDisabled}
+              className="inline-flex items-center gap-1.5 rounded-[8px] bg-[#293F2D] px-3 py-1.5 font-semibold text-white disabled:opacity-40">
+              <Download className="w-3.5 h-3.5" />
+              {exportingId === formId ? 'Exporting PDF…' : 'Export verified PDF'}
+            </button>
+          )}
         </div>
       )}
 
@@ -217,10 +241,10 @@ export default function ReviewQueuePage({
                     <button
                       type="button"
                       disabled={finalizeDisabled}
-                      onClick={() => handleFinalize([form])}
+                      onClick={() => handleExport(form)}
                       className="rounded-[8px] bg-[#293F2D] px-3 py-1.5 text-[12px] font-semibold text-white hover:bg-[#203324] disabled:opacity-40"
                     >
-                      {finalizingId === form.id ? 'Finalizing…' : 'Finalize form'}
+                      {finalizingId === form.id ? 'Finalizing…' : exportingId === form.id ? 'Exporting PDF…' : 'Finalize & export PDF'}
                     </button>
                   </li>
                 ))}

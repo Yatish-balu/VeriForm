@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 from uuid import UUID
 
-from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy import and_, case, distinct, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
+from sqlalchemy.sql.selectable import Subquery
 
 from app.models.orm import Attendance, ChatMessage, Doubt, Form, Session, Student
 
@@ -72,12 +73,30 @@ async def get_form(db: AsyncSession, form_id: UUID) -> Optional[Form]:
         .where(Form.id == form_id)
         .options(
             selectinload(Form.sessions),
-            selectinload(Form.attendance).selectinload(Attendance.student),
+            selectinload(Form.attendance).joinedload(Attendance.student),
             selectinload(Form.doubts),
         )
     )
     result = await db.execute(stmt)
     return result.scalar_one_or_none()
+
+
+async def get_review_forms(db: AsyncSession, form_id: UUID | None = None) -> list[Form]:
+    """Load review details for the visible queue with a fixed set of queries."""
+    has_doubts = select(Doubt.id).where(Doubt.form_id == Form.id)
+    stmt = select(Form).options(
+        selectinload(Form.doubts),
+        selectinload(Form.attendance).joinedload(Attendance.student),
+        selectinload(Form.sessions),
+    )
+    if form_id is not None:
+        stmt = stmt.where(Form.id == form_id, has_doubts.exists())
+    else:
+        stmt = stmt.where(
+            Form.duplicate_of.is_(None),
+            has_doubts.exists(),
+        )
+    return list(await db.scalars(stmt.order_by(Form.created_at.desc(), Form.id)))
 
 
 async def form_exists(db: AsyncSession, form_id: UUID) -> bool:
@@ -93,7 +112,14 @@ async def list_forms(
     Returns a lightweight list of forms with open-doubt counts and finalization eligibility.
     Optionally filtered by uploader or status.
     """
-    open_doubt_count = func.count(Doubt.id).filter(Doubt.resolved.is_(False))
+    category = case(
+        (Doubt.type == "unreadable_usn", Doubt.type),
+        (Doubt.attendance_id.is_not(None), ":attendance"),
+        else_=Doubt.type,
+    )
+    group_message = case((and_(Doubt.attendance_id.is_(None), Doubt.type != "unreadable_usn"), Doubt.message))
+    # Use the same grouping as the Review Queue cards.
+    open_doubt_count = func.count(distinct(tuple_(category, Doubt.attendance_id, group_message))).filter(Doubt.id.is_not(None))
     has_unclear_attendance = select(Attendance.id).where(
         Attendance.form_id == Form.id,
         Attendance.status == "unclear",
@@ -110,7 +136,9 @@ async def list_forms(
             & (open_doubt_count == 0)
             & ~has_unclear_attendance
         ).label("can_finalize"),
-    ).outerjoin(Doubt, Doubt.form_id == Form.id).where(Form.duplicate_of.is_(None)).group_by(Form.id)
+    ).outerjoin(Doubt, and_(Doubt.form_id == Form.id, Doubt.resolved.is_(False))).where(
+        Form.duplicate_of.is_(None)
+    ).group_by(Form.id)
 
     if uploaded_by:
         stmt = stmt.where(Form.uploaded_by == uploaded_by)
@@ -195,6 +223,27 @@ async def save_or_get_student(
 async def get_student_by_usn(db: AsyncSession, usn: str) -> Optional[Student]:
     result = await db.execute(select(Student).where(Student.usn == usn))
     return result.scalar_one_or_none()
+
+
+async def save_or_get_students(db: AsyncSession, names_by_usn: dict[str, str]) -> dict[str, Student]:
+    """Insert missing students in batches while keeping existing roster entries."""
+    ordered_usns = sorted(names_by_usn)
+    students: dict[str, Student] = {}
+    batch_size = 500
+    for start in range(0, len(ordered_usns), batch_size):
+        batch = ordered_usns[start : start + batch_size]
+        inserted = await db.scalars(
+            insert(Student)
+            .values([{"usn": usn, "name": names_by_usn[usn], "branch": _extract_branch(usn)} for usn in batch])
+            .on_conflict_do_nothing(index_elements=[Student.usn])
+            .returning(Student)
+        )
+        students.update((student.usn, student) for student in inserted)
+        existing_usns = [usn for usn in batch if usn not in students]
+        if existing_usns:
+            existing = await db.scalars(select(Student).where(Student.usn.in_(existing_usns)))
+            students.update((student.usn, student) for student in existing)
+    return students
 
 
 # ══════════════════════════════════════════════════════════════
@@ -316,6 +365,35 @@ class ReviewConflict(Exception):
 
 class InvalidResolution(Exception):
     pass
+
+
+async def review_attendance(
+    db: AsyncSession,
+    form_id: UUID,
+    attendance_id: UUID,
+    attendance_status: Literal["present", "absent"],
+    reviewer: UUID,
+) -> list[UUID] | None:
+    """Confirm a cell and resolve its attendance doubts under the form review lock."""
+    form = await db.get(Form, form_id, with_for_update=True)
+    if form is None:
+        return None
+    if form.duplicate_of is not None or form.status != "needs_review":
+        raise ReviewConflict("Only the original Form-B awaiting review can be edited.")
+    attendance = await db.scalar(select(Attendance).where(
+        Attendance.id == attendance_id, Attendance.form_id == form_id,
+    ))
+    if attendance is None:
+        return None
+    if attendance.status != attendance_status or attendance.resolved_at is None:
+        await update_attendance_status(db, attendance_id, attendance_status, reviewer)
+    resolved = await db.scalars(update(Doubt).where(
+        Doubt.form_id == form_id,
+        Doubt.attendance_id == attendance_id,
+        Doubt.type != "unreadable_usn",
+        or_(Doubt.resolved.is_(False), Doubt.resolution.in_(("present", "absent"))),
+    ).values(resolved=True, resolution=attendance_status).returning(Doubt.id))
+    return list(resolved)
 
 
 async def resolve_doubt(
@@ -449,7 +527,8 @@ def _current_sessions(
     *,
     form_id: Optional[UUID] = None,
     exam_year: Optional[int] = None,
-):
+    semester: int | None = None,
+) -> Subquery:
     """Pick one source per room and paper, preferring a verified upload."""
     room = func.upper(func.trim(Form.room_no))
     ranked = (
@@ -476,7 +555,11 @@ def _current_sessions(
     else:
         ranked = ranked.where(Form.duplicate_of.is_(None))
     if exam_year is not None:
-        ranked = ranked.where(func.extract("year", Session.exam_date) == exam_year)
+        ranked = ranked.where(Session.exam_date >= date(exam_year, 1, 1))
+        if exam_year < 9999:
+            ranked = ranked.where(Session.exam_date < date(exam_year + 1, 1, 1))
+    if semester is not None:
+        ranked = ranked.where(Form.semesters == [semester])
     sources = ranked.subquery()
     return (
         select(sources.c.session_id, sources.c.form_status)
@@ -494,34 +577,42 @@ async def get_summary_options(
     *,
     form_id: Optional[UUID] = None,
     exam_year: Optional[int] = None,
-) -> dict:
-    """Discover the rooms, branches, and exam years represented by saved sheets."""
-    sources = _current_sessions(form_id=form_id)
-    result = await db.execute(
-        select(
-            func.upper(func.trim(Form.room_no)),
-            func.extract("year", Session.exam_date),
-            func.upper(func.trim(Student.branch)),
-        )
+    semester: int | None = None,
+) -> dict[str, list[str] | list[int]]:
+    """Keep all filter choices discoverable without scanning unrelated attendance."""
+    sources = _current_sessions(form_id=form_id, exam_year=exam_year, semester=semester)
+    available_filters = (
+        select(func.extract("year", Session.exam_date).label("year"), Form.semesters)
+        .select_from(Session)
+        .join(Form, Form.id == Session.form_id)
+        .where(Form.status.in_(("final", "needs_review")))
+        .where(Form.id == form_id if form_id is not None else Form.duplicate_of.is_(None))
+        .distinct()
+        .cte()
+    )
+    semester_choices = select(func.unnest(available_filters.c.semesters).label("semester")).subquery()
+    matching = (
+        select(func.upper(func.trim(Form.room_no)).label("room"), func.upper(func.trim(Student.branch)).label("branch"))
         .select_from(Session)
         .join(sources, sources.c.session_id == Session.id)
         .join(Form, Form.id == Session.form_id)
         .outerjoin(Attendance, Attendance.session_id == Session.id)
         .outerjoin(Student, Student.id == Attendance.student_id)
         .distinct()
+        .cte()
     )
-    years: set[int] = set()
-    rooms: set[str] = set()
-    branches: set[str] = set()
-    for room, year_value, branch in result:
-        year = int(year_value)
-        years.add(year)
-        if exam_year is None or year == exam_year:
-            if room:
-                rooms.add(room)
-            if branch:
-                branches.add(branch)
-    return {"exam_years": sorted(years, reverse=True), "rooms": sorted(rooms), "branches": sorted(branches)}
+    years, semesters, rooms, branches = (await db.execute(select(
+        select(func.array_agg(func.distinct(available_filters.c.year))).scalar_subquery(),
+        select(func.array_agg(func.distinct(semester_choices.c.semester))).scalar_subquery(),
+        select(func.array_agg(func.distinct(matching.c.room))).scalar_subquery(),
+        select(func.array_agg(func.distinct(matching.c.branch))).scalar_subquery(),
+    ))).one()
+    return {
+        "exam_years": sorted(map(int, years or []), reverse=True),
+        "semesters": [str(number) for number in sorted(semesters or [])],
+        "rooms": sorted(room for room in rooms or [] if room),
+        "branches": sorted(branch for branch in branches or [] if branch),
+    }
 
 
 async def get_room_summary(
@@ -530,15 +621,20 @@ async def get_room_summary(
     *,
     form_id: Optional[UUID] = None,
     exam_year: Optional[int] = None,
+    semester: int | None = None,
+    session_id: UUID | None = None,
 ) -> List[Dict]:
     """Return attendance and verification status for each paper in a room."""
-    sources = _current_sessions(room_no, form_id=form_id, exam_year=exam_year)
-    result = await db.execute(
+    sources = _current_sessions(room_no, form_id=form_id, exam_year=exam_year, semester=semester)
+    stmt = (
         select(Session, sources.c.form_status)
         .join(sources, sources.c.session_id == Session.id)
-        .options(selectinload(Session.attendance).selectinload(Attendance.student))
+        .options(selectinload(Session.attendance).joinedload(Attendance.student))
         .order_by(Session.exam_date, Session.subject_code, Session.id)
     )
+    if session_id is not None:
+        stmt = stmt.where(Session.id == session_id)
+    result = await db.execute(stmt)
 
     summary = []
     for session, form_status in result:
@@ -568,9 +664,10 @@ async def get_branch_summary(
     *,
     form_id: Optional[UUID] = None,
     exam_year: Optional[int] = None,
+    semester: int | None = None,
 ) -> List[Dict]:
     """Aggregate a branch's attendance by paper across rooms."""
-    sources = _current_sessions(form_id=form_id, exam_year=exam_year)
+    sources = _current_sessions(form_id=form_id, exam_year=exam_year, semester=semester)
     subject_code = func.upper(func.trim(Session.subject_code))
     result = await db.execute(
         select(
