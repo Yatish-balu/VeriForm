@@ -9,9 +9,9 @@ import uuid
 from datetime import datetime, date
 from sqlalchemy import (
     Boolean, Column, Date, DateTime, Float, ForeignKey,
-    Integer, String, Text, UniqueConstraint,
+    Integer, SmallInteger, String, Text, UniqueConstraint,
 )
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import ARRAY, UUID
 from sqlalchemy.orm import DeclarativeBase, relationship
 from sqlalchemy.sql import func
 
@@ -30,6 +30,7 @@ class Form(Base):
     room_no             = Column(Text, nullable=False)
     exam_name           = Column(Text, nullable=False)
     semester            = Column(Text, nullable=False)
+    semesters           = Column(ARRAY(SmallInteger), nullable=False, server_default="{}")
     department          = Column(Text, nullable=False)
     image_url           = Column(Text, nullable=True)
     footer_present_raw  = Column(Text, nullable=True)

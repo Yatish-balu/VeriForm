@@ -6,7 +6,7 @@ import AskAIDrawer from './components/AskAIDrawer';
 import HelpModal from './components/HelpModal';
 import LoginPage from './pages/LoginPage';
 import UploadBFormPage from './pages/UploadBFormPage';
-import ReviewQueuePage from './pages/ReviewQueuePage';
+import ReviewQueuePage, { groupDoubts } from './pages/ReviewQueuePage';
 import RoomSummariesPage from './pages/RoomSummariesPage';
 import BranchSummariesPage from './pages/BranchSummariesPage';
 import FormHistoryPage from './pages/FormHistoryPage';
@@ -36,6 +36,7 @@ function WorkspaceShell() {
   const [uploadedFile, setUploadedFile] = useState(null);
   const [uploadedPreviewUrl, setUploadedPreviewUrl] = useState(null);
   const [doubts, setDoubts] = useState([]);
+  const [doubtsScope, setDoubtsScope] = useState(undefined);
   const [doubtsLoading, setDoubtsLoading] = useState(true);
   const [doubtsError, setDoubtsError] = useState('');
   const [doubtsRevision, setDoubtsRevision] = useState(0);
@@ -44,6 +45,8 @@ function WorkspaceShell() {
   const [historyError, setHistoryError] = useState('');
   const [historyRevision, setHistoryRevision] = useState(0);
   const userId = user?.id;
+  const reviewActive = location.pathname === '/review';
+  const reviewFormId = reviewActive ? new URLSearchParams(location.search).get('form_id') : null;
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
   const [helpModalOpen, setHelpModalOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -59,19 +62,22 @@ function WorkspaceShell() {
   }, [user]);
 
   useEffect(() => {
-    if (!userId) return;
+    if (!userId || !reviewActive) return;
     const controller = new AbortController();
     setDoubtsLoading(true);
     setDoubtsError('');
-    fetchReviewDoubts(controller.signal).then(({ data }) => {
-      if (!controller.signal.aborted) setDoubts(data);
+    fetchReviewDoubts(reviewFormId, controller.signal).then(({ data }) => {
+      if (!controller.signal.aborted) {
+        setDoubts(data);
+        setDoubtsScope(reviewFormId);
+      }
     }).catch((error) => {
       if (!controller.signal.aborted) setDoubtsError(error.message);
     }).finally(() => {
       if (!controller.signal.aborted) setDoubtsLoading(false);
     });
     return () => controller.abort();
-  }, [userId, doubtsRevision]);
+  }, [userId, reviewActive, reviewFormId, doubtsRevision]);
 
   useEffect(() => {
     if (!userId) {
@@ -113,7 +119,10 @@ function WorkspaceShell() {
     return <Navigate to="/login" replace state={{ from: location }} />;
   }
 
-  const openDoubtsCount = doubts.filter((d) => !d.resolved).length;
+  const reviewScopeLoaded = reviewActive && doubtsScope === reviewFormId && !doubtsError;
+  const openDoubtsCount = reviewScopeLoaded
+    ? groupDoubts(doubts).filter(({ current }) => !current.resolved).length
+    : historyForms.reduce((total, form) => total + (!reviewFormId || form.id === reviewFormId ? (form.open_doubts || 0) : 0), 0);
   const pageTitle = PAGE_TITLES[location.pathname] || 'Upload B-Form';
 
   const refreshHistory = () => {
@@ -203,6 +212,7 @@ function WorkspaceShell() {
                     refreshDoubts();
                   }}
                   onNavigateReview={(formId) => navigate(`/review?form_id=${encodeURIComponent(formId)}`)}
+                  onFormFinalized={handleFormFinalized}
                 />
               }
             />
@@ -210,9 +220,9 @@ function WorkspaceShell() {
               path="/review"
               element={
                 <ReviewQueuePage
-                  doubts={doubts}
+                  doubts={reviewScopeLoaded ? doubts : []}
                   setDoubts={setDoubts}
-                  doubtsLoading={doubtsLoading}
+                  doubtsLoading={doubtsLoading || (!reviewScopeLoaded && !doubtsError)}
                   doubtsError={doubtsError}
                   onRetryDoubts={refreshDoubts}
                   forms={historyForms}
@@ -234,6 +244,7 @@ function WorkspaceShell() {
                   error={historyError}
                   onRetry={refreshHistory}
                   onOpenUpload={() => navigate('/upload')}
+                  onFormFinalized={handleFormFinalized}
                 />
               }
             />

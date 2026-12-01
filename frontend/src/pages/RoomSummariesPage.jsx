@@ -1,40 +1,74 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Download } from 'lucide-react';
+import { exportRoomSession } from '../api/client';
 import SummaryFilters, { useSavedSummary } from '../components/SummaryFilters';
+import { downloadBlob } from '../utils/download';
+
+function csvCell(value) {
+  const text = String(value ?? '');
+  const safe = /^\s*[=+@-]|^[\t\r\n]/.test(text) ? `'${text}` : text;
+  return `"${safe.replaceAll('"', '""')}"`;
+}
+
+function downloadCsv(roomNo, session, filename) {
+  const rows = [
+    ['Room', 'Date', 'Subject Code', 'USN', 'Name', 'Status'],
+    ...session.present_students.map((s) => [
+      roomNo, session.exam_date, session.subject_code, s.usn, s.name, 'Present',
+    ]),
+    ...session.absent_students.map((s) => [
+      roomNo, session.exam_date, session.subject_code, s.usn, s.name, 'Absent',
+    ]),
+  ];
+  const csv = rows.map((row) => row.map(csvCell).join(',')).join('\r\n');
+  downloadBlob(new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' }), filename);
+}
+
+function SessionExport({ roomNo, session }) {
+  const [exporting, setExporting] = useState(false);
+  const [error, setError] = useState('');
+
+  const handleExport = async (event) => {
+    const format = event.target.value;
+    const stem = `${roomNo}_${session.subject_code}_${session.exam_date}`.replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 160);
+    const filename = `${stem}.${format}`;
+    setError('');
+    setExporting(true);
+    try {
+      if (format === 'csv') downloadCsv(roomNo, session, filename);
+      else await exportRoomSession(roomNo, session, format, filename);
+    } catch (error) {
+      setError(error.message || 'Unable to export this exam session.');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  return (
+    <div className="max-w-full">
+      <div className="relative">
+        <Download aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2" />
+        <select
+          aria-label={`Export ${session.subject_code} on ${session.exam_date}`}
+          value=""
+          disabled={exporting}
+          onChange={handleExport}
+          className="rounded-[10px] border border-[#E5E7EB] bg-white py-2 pl-8 pr-3 text-[12.5px] font-medium text-[#111827] hover:bg-[#F7F7F5] disabled:opacity-60"
+        >
+          <option value="" disabled>{exporting ? 'Exporting…' : 'Export'}</option>
+          <option value="pdf">PDF</option>
+          <option value="png">PNG image</option>
+          <option value="csv">CSV</option>
+        </select>
+      </div>
+      {error && <p role="alert" className="mt-2 max-w-[240px] text-[12.5px] text-[#991B1B]">{error}</p>}
+    </div>
+  );
+}
 
 export default function RoomSummariesPage() {
   const view = useSavedSummary('room');
   const { selected: selectedRoom, summary } = view;
-
-  const handleDownloadCsv = (session) => {
-    const rows = [
-      ['Room', 'Date', 'Subject Code', 'USN', 'Name', 'Status'],
-      ...session.present_students.map((s) => [
-        selectedRoom,
-        session.exam_date,
-        session.subject_code,
-        s.usn,
-        s.name,
-        'Present',
-      ]),
-      ...session.absent_students.map((s) => [
-        selectedRoom,
-        session.exam_date,
-        session.subject_code,
-        s.usn,
-        s.name,
-        'Absent',
-      ]),
-    ];
-    const csv = rows.map((r) => r.join(',')).join('\n');
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${selectedRoom.replace(/\s+/g, '_')}_${session.subject_code}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
 
   return (
     <div className="px-5 sm:px-8 lg:px-[42px] pt-[26px] pb-[32px] max-w-[1440px]">
@@ -73,14 +107,7 @@ export default function RoomSummariesPage() {
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => handleDownloadCsv(session)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] border border-[#E5E7EB] text-[12.5px] font-medium text-[#111827] hover:bg-[#F7F7F5]"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Export CSV</span>
-                </button>
+                <SessionExport roomNo={selectedRoom} session={session} />
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[#E5E7EB] bg-[#FAF9F7]">

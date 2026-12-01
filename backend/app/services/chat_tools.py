@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, List
+from typing import Any, List, TypedDict
 from uuid import UUID
 
 from google import genai
@@ -44,6 +44,42 @@ Return valid JSON with:
   "args": dict
 }
 """
+
+
+class AbsenteeRow(TypedDict):
+    room_no: str
+    usn: str
+    name: str
+    branch: str
+    subject_code: str
+    exam_date: str
+
+
+def _format_absentees(rows: list[AbsenteeRow], room_no: str | None) -> str:
+    if not rows:
+        return "No absences were recorded for this search."
+
+    columns = ["Student", "USN", "Branch", "Subject code", "Exam date"]
+    if not room_no:
+        columns.insert(0, "Room")
+
+    records = len(rows)
+    students = len({row["usn"] for row in rows})
+    scope = f" in Room {room_no}" if room_no else ""
+    text = [
+        f"Found {records} absence {'record' if records == 1 else 'records'} for "
+        f"{students} {'student' if students == 1 else 'students'}{scope}.",
+        "",
+        "| " + " | ".join(columns) + " |",
+        "| " + " | ".join(["---"] * len(columns)) + " |",
+    ]
+    for row in rows:
+        cells = [row["name"], row["usn"], row["branch"], row["subject_code"], row["exam_date"]]
+        if not room_no:
+            cells.insert(0, row["room_no"])
+        escaped = [" ".join(cell.split()).replace("|", r"\|") for cell in cells]
+        text.append("| " + " | ".join(escaped) + " |")
+    return "\n".join(text)
 
 
 async def _execute_tool(tool: str, args: dict[str, Any], db: AsyncSession) -> dict[str, Any]:
@@ -98,7 +134,7 @@ async def _execute_tool(tool: str, args: dict[str, Any], db: AsyncSession) -> di
                 except Exception:
                     pass
 
-            result = await db.execute(stmt)
+            result = await db.execute(stmt.order_by(Session.exam_date, Session.subject_code, Student.name, Student.usn))
             rows = result.scalars().all()
             return {
                 "room_no": room_no,
@@ -201,6 +237,8 @@ async def handle_chat_message(
     tool_data = {}
     if tool_name != "general_qa":
         tool_data = await _execute_tool(tool_name, tool_args, db)
+    if tool_name == "get_absentees" and "absentees" in tool_data:
+        return _format_absentees(tool_data["absentees"], tool_data.get("room_no"))
 
     # 3. Grounded natural-language synthesizer
     synthesis_prompt = f"""You are VeriForm AI, a helpful and precise exam attendance assistant.
@@ -210,6 +248,9 @@ Rules:
 - If the data shows an empty list of absentees (e.g. "absentees": [] or "multi_absentees": []), clearly state that no students were absent matching that query (e.g. "No students were absent in more than one paper" or "There are no absentees recorded for this session").
 - Never hallucinate or guess students, USNs, or counts.
 - Mention student names, USNs, subject codes, and room/exam dates when available in the database query result.
+- When showing room or branch attendance by exam session, use an unfenced Markdown table with one row per session. Use columns Exam date, Subject code, Total, Present, Absent, Unclear, Attendance rate, and Verification. Use the database percentage and verification flag for each row. Label a false verification flag "Awaiting review".
+- For these summaries, introduce the table with a short sentence and put the session counts in the table. If there are no matching sessions, explain that in plain text.
+- Use an unfenced Markdown table when listing student attendance records or students absent from multiple papers. Keep one record per row and include only fields returned by the database.
 - Keep the response clear, professional, and concise.
 
 Database query result:

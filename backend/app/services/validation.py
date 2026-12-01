@@ -7,19 +7,24 @@ Returns a list of raw doubt dicts ready for svc.save_doubts_bulk().
 from __future__ import annotations
 
 import re
-from collections import defaultdict
-from typing import Dict, List, Optional, Tuple
+from collections import Counter, defaultdict
+from dataclasses import replace
+from typing import Dict, List, Literal, Optional, Tuple
 from uuid import UUID
 
 from app.core.config import settings
 from app.models.orm import Attendance
-from app.services.gemini_extraction import ExtractedForm
+from app.services.gemini_extraction import ExtractedCell, ExtractedForm
 
 _USN_RE = re.compile(r"^1DS\d{2}[A-Z]{2}\d{3}$")
 _AB_NOTE_RE = re.compile(r"\bab\b|cross|scribbl", re.IGNORECASE)
+_AMBIGUOUS_MARK_RE = re.compile(r"\b(?:cross(?:ed)?|scribbl\w*|ambiguous|unclear|illegible|uncertain)\b", re.IGNORECASE)
+_ABSENCE_MARK_RE = re.compile(r"(?:ab\.?|a\.\s*b\.?|absent\.?|[-–—])", re.IGNORECASE)
+_NAME_SEPARATOR_RE = re.compile(r"[\s.'’-]+")
 _NUMERIC_RE = re.compile(r"\d+")
 _SUM_FOOTER_RE = re.compile(r"\d+(?:\s*\+\s*\d+)*")
 _UNREADABLE_NAMES = {"unreadable", "illegible", "unknown", "n/a", "na", "-"}
+FooterStatus = Literal["present", "absent"]
 
 
 def identity_needs_review(usn: str, name: str) -> bool:
@@ -54,6 +59,130 @@ def _is_unusual_footer(raw: Optional[str]) -> bool:
     if not text:
         return False
     return not bool(_NUMERIC_RE.fullmatch(text))
+
+
+def _session_footers(extracted: ExtractedForm, status: FooterStatus) -> list[str | None]:
+    """Read totals by column, with a fallback for ordered legacy footer strings."""
+    if status == "present":
+        raw = extracted.footer_present_raw
+        columns = [session.footer_present_raw for session in extracted.sessions]
+    else:
+        raw = extracted.footer_absent_raw
+        columns = [session.footer_absent_raw for session in extracted.sessions]
+    legacy = re.split(r"[,;\n]", raw or "")
+    if len(legacy) != len(columns):
+        legacy = [""] * len(columns)
+    return [(column or fallback).strip() or None for column, fallback in zip(columns, legacy)]
+
+
+def _name_words(text: str) -> list[str]:
+    return [word for word in _NAME_SEPARATOR_RE.split(text.casefold()) if word]
+
+
+def _matches_student_name(mark: str, name: str) -> bool:
+    if name.strip().casefold() in _UNREADABLE_NAMES:
+        return False
+    words = _name_words(mark)
+    name_words = _name_words(name)
+    return bool(words and len(words[0]) >= 3 and all(word.isalpha() for word in words) and (
+        words == name_words or (len(words) == 1 and words[0] in name_words)
+    ))
+
+
+def _check_cell_mark(cell: ExtractedCell, name: str, absent_total: int | None) -> ExtractedCell:
+    if (
+        cell.status == "unclear"
+        or cell.confidence < settings.CONFIDENCE_THRESHOLD
+        or cell.mark_type in (None, "ambiguous", "unknown")
+        or _AMBIGUOUS_MARK_RE.search(cell.ai_note or "")
+    ):
+        return replace(cell, status="unclear")
+
+    mark = (cell.mark_text or "").strip()
+    standalone_absence = _ABSENCE_MARK_RE.fullmatch(mark) is not None
+    if cell.status == "absent" and not standalone_absence and _matches_student_name(mark, name):
+        return replace(cell, status="present", mark_type="signature", ai_note=None)
+
+    if cell.mark_type == "absence_mark" and (not standalone_absence or cell.status != "absent"):
+        return replace(
+            cell, status="unclear", mark_type="ambiguous", confidence=0.0,
+            ai_note="The full mark does not confirm a standalone absence notation. Check the handwriting.",
+        )
+    if (cell.mark_type == "signature" and cell.status == "absent") or (
+        cell.mark_type == "blank" and (cell.status == "present" or mark)
+    ):
+        return replace(
+            cell, status="unclear", mark_type="ambiguous", confidence=0.0,
+            ai_note="The written mark conflicts with the proposed attendance status. Check the handwriting.",
+        )
+    if cell.status == "absent" and absent_total == 0:
+        return replace(
+            cell, status="unclear", confidence=0.0,
+            ai_note="The written absentee total for this exam is zero. Recheck this mark against the signatures.",
+        )
+    if cell.mark_type == "absence_mark" and re.sub(r"[.\s]+", "", mark.casefold()) == "ab":
+        words = _name_words(name)
+        if any(word.startswith("ab") for word in words) or "".join(word[0] for word in words[:2]) == "ab":
+            return replace(
+                cell, status="unclear", mark_type="ambiguous", confidence=0.0,
+                ai_note="Ab could be part of this student's signature or an absence mark. Check the full handwriting.",
+            )
+    return cell
+
+
+def validate_attendance_marks(extracted: ExtractedForm) -> ExtractedForm:
+    """Check each aligned reading against its complete mark and exam footer."""
+    absent_totals = [_parse_footer_int(value) for value in _session_footers(extracted, "absent")]
+    return replace(extracted, students=[
+        replace(student, cells=[
+            _check_cell_mark(cell, student.name, absent_total)
+            for cell, absent_total in zip(student.cells, absent_totals, strict=True)
+        ])
+        for student in extracted.students
+    ])
+
+
+def _footer_doubts(extracted: ExtractedForm) -> list[dict]:
+    doubts: list[dict] = []
+    counts: dict[str, Counter[str]] = defaultdict(Counter)
+    for student in extracted.students:
+        for cell in student.cells:
+            counts[cell.subject_code][cell.status] += 1
+
+    unusual = False
+    statuses: tuple[FooterStatus, ...] = ("present", "absent")
+    for status in statuses:
+        values = _session_footers(extracted, status)
+        if any(value is not None for value in values):
+            checks = [
+                (f"{session.exam_date} {session.subject_code.removeprefix(f'{session.exam_date} ')}", value, counts[session.subject_code])
+                for session, value in zip(extracted.sessions, values)
+            ]
+        else:
+            raw = extracted.footer_present_raw if status == "present" else extracted.footer_absent_raw
+            checks = [("", raw, sum(counts.values(), Counter()))]
+
+        for label, raw, column in checks:
+            unusual |= _is_unusual_footer(raw)
+            expected = _parse_footer_int(raw)
+            counted = column[status]
+            unclear = column["unclear"]
+            if expected is not None and not counted <= expected <= counted + unclear:
+                context = f"{label}: " if label else ""
+                doubts.append({
+                    "attendance_id": None,
+                    "type": "footer_mismatch",
+                    "message": f"{context}Written {status} total is {raw}. Counted {counted}, with {unclear} unclear.",
+                    "ai_guess": None,
+                })
+    if unusual:
+        doubts.append({
+            "attendance_id": None,
+            "type": "unusual_footer",
+            "message": "Unusual footer, please explain",
+            "ai_guess": None,
+        })
+    return doubts
 
 
 def _build_attendance_id_map(
@@ -140,13 +269,13 @@ def generate_doubts(
                 doubts.append({
                     "attendance_id": att_id,
                     "type": "low_confidence",
-                    "message": "Is this a signature?",
+                    "message": cell.ai_note or "Is this a signature?",
                     "ai_guess": cell.status,
                 })
 
             # Keep legacy notes usable while new readings supply a structured mark.
             if cell.mark_type in ("absence_mark", "ambiguous") or (
-                cell.ai_note and _AB_NOTE_RE.search(cell.ai_note)
+                cell.mark_type is None and cell.ai_note and _AB_NOTE_RE.search(cell.ai_note)
             ):
                 doubts.append({
                     "attendance_id": att_id,
@@ -162,35 +291,7 @@ def generate_doubts(
                     "ai_guess": cell.status,
                 })
 
-    # ── Rule 3: Footer present count mismatch ────────────────
-    footer_int = _parse_footer_int(extracted.footer_present_raw)
-    if footer_int is not None:
-        counted = sum(
-            1
-            for student in extracted.students
-            for cell in student.cells
-            if cell.status == "present"
-        )
-        if counted != footer_int:
-            footer_raw = (extracted.footer_present_raw or "").strip()
-            doubts.append({
-                "attendance_id": None,
-                "type": "footer_mismatch",
-                "message": f"Footer says {footer_raw} but I counted {counted}",
-                "ai_guess": None,
-            })
-
-    # ── Rule 4: Unusual non-numeric footer ───────────────────
-    if (
-        _is_unusual_footer(extracted.footer_present_raw)
-        or _is_unusual_footer(extracted.footer_absent_raw)
-    ):
-        doubts.append({
-            "attendance_id": None,
-            "type": "unusual_footer",
-            "message": "Unusual footer, please explain",
-            "ai_guess": None,
-        })
+    doubts.extend(_footer_doubts(extracted))
 
     # ── Rule 6: Present in earlier session, absent in later ──
     ordered_sessions = sorted(
